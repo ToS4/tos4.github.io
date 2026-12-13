@@ -1,0 +1,126 @@
+name: Fetch portfolio artwork
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/portfolio-artwork.yml']
+permissions:
+  contents: write
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch public artwork
+        run: |
+          python3 - <<'PY'
+          import json, re, html, concurrent.futures
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode, urlparse
+          from html.parser import HTMLParser
+          page=Path("index.html")
+          markup=page.read_text()
+          out=Path("images/portfolio")
+          out.mkdir(parents=True,exist_ok=True)
+          discord="900406132118552626"
+          class Tags(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.games={}
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=="img" and a.get("data-place-id"): self.games[a["data-place-id"]]=a.get("data-original-src",a.get("src"))
+          parser=Tags(); parser.feed(markup)
+          def fetch(url):
+              with urlopen(Request(url,headers={"User-Agent":"Mozilla/5.0 (Portfolio artwork retrieval)","Accept":"*/*"}),timeout=10) as r:
+                  return r.read(10000001),r.headers.get_content_type()
+          def js(url):
+              return json.loads(fetch(url)[0])
+          def save(url,name):
+              if not url or urlparse(url).scheme!="https": return None
+              data,mime=fetch(url)
+              ext={"image/png":"png","image/jpeg":"jpg","image/webp":"webp","image/gif":"gif","image/avif":"avif"}.get(mime)
+              if not ext or not data or len(data)>10000000: raise ValueError("not image")
+              if mime=="image/png" and not data.startswith(b"\x89PNG"): raise ValueError("invalid PNG")
+              if mime=="image/jpeg" and not data.startswith(b"\xff\xd8"): raise ValueError("invalid JPEG")
+              path=out/(name+"."+ext); path.write_bytes(data); return path.as_posix()
+          def game(pair):
+              pid,original=pair
+              q=urlencode({"placeIds":pid,"returnPolicy":"PlaceHolder","size":"512x512","format":"Png","isCircular":"false"})
+              candidates=[]
+              for domain in ("roblox.com","roproxy.com"):
+                  try:
+                      for x in js("https://thumbnails."+domain+"/v1/places/gameicons?"+q)["data"]:
+                          if str(x.get("targetId"))==pid and x.get("state")=="Completed": candidates.append(x["imageUrl"])
+                  except Exception as e: print(pid,domain,"place icon",str(e))
+              for domain in ("roblox.com","roproxy.com"):
+                  try:
+                      uid=9074890623 if pid=="138141936718499" else js("https://apis."+domain+"/universes/v1/places/"+pid+"/universe")["universeId"]
+                      q2=urlencode({"universeIds":uid,"size":"512x512","format":"Png","isCircular":"false"})
+                      for x in js("https://thumbnails."+domain+"/v1/games/icons?"+q2)["data"]:
+                          if str(x.get("targetId"))==str(uid) and x.get("state")=="Completed": candidates.append(x["imageUrl"])
+                  except Exception as e: print(pid,domain,"universe icon",str(e))
+              candidates.append(original)
+              for url in dict.fromkeys(candidates):
+                  try:
+                      if url and (urlparse(url).hostname or "").endswith(".rbxcdn.com"):
+                          p=save(url,"game-"+pid)
+                          if p: print(pid,"saved",p); return pid,p
+                  except Exception as e: print(pid,"CDN",str(e))
+              # Tracker pages are exact place-ID routes; only accept Roblox CDN images.
+              for site in ("https://www.rolimons.com/game/"+pid,"https://www.roblox.com/games/"+pid):
+                  try:
+                      doc=fetch(site)[0].decode("utf-8","replace")
+                      class Meta(HTMLParser):
+                          url=None
+                          def handle_starttag(self,t,attrs):
+                              a=dict(attrs)
+                              if t=="meta" and a.get("property")=="og:image": self.url=a.get("content")
+                      m=Meta();m.feed(doc)
+                      if m.url and (urlparse(m.url).hostname or "").endswith(".rbxcdn.com"):
+                          p=save(m.url,"game-"+pid)
+                          if p: print(pid,"saved tracker artwork",p);return pid,p
+                  except Exception as e: print(pid,"tracker",str(e))
+              if pid=="138141936718499":
+                  try:
+                      p=save("https://cdn.static.pikoya.com/robloxgo/games/138141936718499/thumbnail_1","game-"+pid)
+                      if p: print(pid,"saved RobloxGo screenshot",p);return pid,p
+                  except Exception as e: print(pid,"RobloxGo",str(e))
+              return pid,None
+          with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+              local=dict(pool.map(game,parser.games.items()))
+          def avatar():
+              for service in ("https://api.lanyard.rest/v1/users/","https://discord-lookup.lookupbotdc.workers.dev/search/"):
+                  try:
+                      d=js(service+discord)
+                      u=d.get("data",{}).get("discord_user") or d.get("user") or {}
+                      h=u.get("avatar")
+                      if str(u.get("id"))==discord and h and re.fullmatch(r"[a-zA-Z0-9_]+",h):
+                          p=save("https://cdn.discordapp.com/avatars/"+discord+"/"+h+".png?size=256","discord-avatar")
+                          if p: print("Discord avatar saved",p);return p
+                  except Exception as e: print("Discord lookup",service,str(e))
+              return None
+          def replace_src(tag,path):
+              return re.sub(r'\bsrc="[^"]*"',lambda m:'src="'+html.escape(path,quote=True)+'"',tag,count=1)
+          def update_game(m):
+              tag=m.group(0);pid=re.search(r'data-place-id="(\d+)"',tag)
+              return replace_src(tag,local[pid.group(1)]) if pid and local.get(pid.group(1)) else tag
+          markup=re.sub(r'<img\b[^>]*data-place-id="\d+"[^>]*>',update_game,markup)
+          a=avatar()
+          if a:
+              def update_avatar(m):
+                  tag=replace_src(m.group(0),a)
+                  tag=re.sub(r'\balt="[^"]*"','alt="Discord profile avatar"',tag)
+                  return tag if 'data-local-avatar=' in tag else tag.replace('<img ','<img data-local-avatar="true" ',1)
+              markup=re.sub(r'<img\b[^>]*id="profile-avatar"[^>]*>',update_avatar,markup)
+          page.write_text(markup)
+          print("Artwork saved:",sum(bool(v) for v in local.values()),"/",len(local),"Discord avatar:",bool(a))
+          PY
+      - name: Commit downloaded artwork
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          if [ -d images/portfolio ]; then git add images/portfolio; fi
+          if git diff --cached --quiet; then echo "No new artwork downloaded"; else git commit -m "Save portfolio artwork locally"; git push; fi
